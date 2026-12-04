@@ -11,6 +11,7 @@ jobs:
   run-tests:
     name: Run Flutter tests
     runs-on: ubuntu-latest
+    container: ghcr.io/saber-notes/saber_test_env:latest
     timeout-minutes: 20
     steps:
       - name: Checkout code
@@ -18,7 +19,15 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: "./.github/shared_workflows/install_apt_dependencies"
+      - name: Add Git safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Hash pubspec.yaml
+        id: hash-pubspec
+        shell: bash
+        run: |
+          # Works around `hashFiles` failing in the post-cache step
+          echo "hash=${{ hashFiles('**/pubspec.yaml') }}" >> "$GITHUB_OUTPUT"
 
       - name: Setup cache
         uses: actions/cache@v6.1.0
@@ -35,7 +44,7 @@ jobs:
             windows/flutter/ephemeral/
             ~/.dartServer/
             ~/.dart-tool/
-          key: ${{ runner.OS }}-saber-${{ hashFiles('**/pubspec.yaml') }}
+          key: ${{ runner.OS }}-saber-${{ steps.hash-pubspec.outputs.hash }}
           restore-keys: |
             ${{ runner.OS }}-saber-
 

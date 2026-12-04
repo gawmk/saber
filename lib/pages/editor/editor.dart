@@ -4,15 +4,15 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:collapsible/collapsible.dart';
+import 'package:cupertino_ui/cupertino_ui.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/cupertino.dart';
 import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_quill/flutter_quill.dart' as flutter_quill;
 import 'package:keybinder/keybinder.dart';
 import 'package:logging/logging.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:pdfrx/pdfrx.dart';
 import 'package:saber/components/canvas/_asset_cache.dart';
@@ -400,8 +400,25 @@ class EditorState extends State<Editor> {
         // insert the page at the correct index
         coreInfo.pages.insert(historic.pageIndex, historic.page);
 
-        // fix the page indices of all pages after this one
+        // fix the page indices of all following pages
         for (int i = historic.pageIndex + 1; i < coreInfo.pages.length; ++i) {
+          final page = coreInfo.pages[i];
+          page.updatePageIndex(i);
+        }
+
+      case (final HistoricMultiplePageDelete historic):
+        // make sure we already have a (blank/otherwise) page at this index
+        createPage(historic.pageIndex - 1);
+
+        // insert the pages at the correct index
+        coreInfo.pages.insertAll(historic.pageIndex, historic.pages);
+
+        // fix the page indices of all following pages
+        for (
+          var i = historic.pageIndex + historic.pages.length;
+          i < coreInfo.pages.length;
+          ++i
+        ) {
           final page = coreInfo.pages[i];
           page.updatePageIndex(i);
         }
@@ -410,8 +427,21 @@ class EditorState extends State<Editor> {
         // remove the page at the given index
         coreInfo.pages.removeAt(historic.pageIndex);
 
-        // fix the page indices of all pages after this one
+        // fix the page indices of all following pages
         for (int i = historic.pageIndex; i < coreInfo.pages.length; ++i) {
+          final page = coreInfo.pages[i];
+          page.updatePageIndex(i);
+        }
+
+      case (final HistoricMultiplePageInsert historic):
+        // remove the page at the given index
+        coreInfo.pages.removeRange(
+          historic.pageIndex,
+          historic.pageIndex + historic.pages.length,
+        );
+
+        // fix the page indices of all following pages
+        for (var i = historic.pageIndex; i < coreInfo.pages.length; ++i) {
           final page = coreInfo.pages[i];
           page.updatePageIndex(i);
         }
@@ -531,20 +561,18 @@ class EditorState extends State<Editor> {
       lastSeenPointerCount = details.pointerCount;
     }
 
-    dragPageIndex = onWhichPageIsFocalPoint(details.focalPoint);
-    if (dragPageIndex == null) return false;
+    if (currentTool == Tool.textEditing) return false;
 
-    if (currentTool == Tool.textEditing) {
-      return false;
-    } else if (stows.editorFingerDrawing.value ||
-        currentPointerKind == PointerDeviceKind.stylus ||
-        currentPointerKind == PointerDeviceKind.invertedStylus ||
-        currentPressure != null) {
-      return true;
-    } else {
+    if (!stows.editorFingerDrawing.value &&
+        currentPointerKind != .stylus &&
+        currentPointerKind != .invertedStylus &&
+        currentPressure == null) {
       log.fine('Non-stylus found, rejected stroke');
       return false;
     }
+
+    dragPageIndex = onWhichPageIsFocalPoint(details.focalPoint);
+    return dragPageIndex != null;
   }
 
   static const changePageThreshold = 50.0;
@@ -1376,19 +1404,24 @@ class EditorState extends State<Editor> {
 
   Future<bool> importPdfFromFilePath(String path) async {
     final pdfDocument = await coreInfo.assetCache.pdfDocumentCache.load(path);
+    if (pdfDocument.pages.isEmpty) {
+      return false;
+    }
 
-    final emptyPage = coreInfo.pages.removeLast();
-    assert(emptyPage.isEmpty);
+    // insert before the empty page
+    final startPageIndex = coreInfo.pages.length - 1;
+    final newPages = <EditorPage>[];
 
     for (final pdfPage in pdfDocument.pages) {
       assert(pdfPage.pageNumber >= 1, 'pdfrx page numbers start at 1');
 
-      // resize to [defaultWidth] to keep pen sizes consistent
-      final pageSize = Size(
-        EditorPage.defaultWidth,
-        EditorPage.defaultWidth * pdfPage.height / pdfPage.width,
+      // Resize to a similar size to other pages
+      final pageSize = EditorPage.normalizePageSize(
+        pdfPage.width,
+        pdfPage.height,
       );
 
+      final pageIndex = coreInfo.pages.length - 1;
       final page = EditorPage(
         size: pageSize,
         backgroundImage: PdfEditorImage(
@@ -1396,7 +1429,7 @@ class EditorState extends State<Editor> {
           pdfBytes: null,
           pdfFile: File(path),
           pdfPage: pdfPage.pageNumber - 1,
-          pageIndex: coreInfo.pages.length,
+          pageIndex: pageIndex,
           pageSize: pageSize,
           naturalSize: pdfPage.size,
           onMoveImage: onMoveImage,
@@ -1406,14 +1439,15 @@ class EditorState extends State<Editor> {
           assetCache: coreInfo.assetCache,
         ),
       );
-      coreInfo.pages.add(page);
-      // TODO(adil192): Group multiple pages into one atomic change
-      history.recordChange(
-        HistoricPageInsert(pageIndex: coreInfo.pages.length - 1, page: page),
-      );
+      coreInfo.pages.insert(pageIndex, page);
+      listenToQuillChanges(page.quill, pageIndex);
+      newPages.add(page);
     }
 
-    coreInfo.pages.add(emptyPage);
+    history.recordChange(
+      HistoricMultiplePageInsert(pageIndex: startPageIndex, pages: newPages),
+    );
+
     if (mounted) setState(() {});
 
     autosaveAfterDelay();
@@ -1698,8 +1732,8 @@ class EditorState extends State<Editor> {
     final colorScheme = ColorScheme.of(context);
     final platform = Theme.of(context).platform;
     final isToolbarVertical =
-        stows.editorToolbarAlignment.value == AxisDirection.left ||
-        stows.editorToolbarAlignment.value == AxisDirection.right;
+        stows.editorToolbarAlignment.value == .left ||
+        stows.editorToolbarAlignment.value == .right;
 
     final Widget canvas = CanvasGestureDetector(
       key: _canvasGestureDetectorKey,
@@ -1747,15 +1781,13 @@ class EditorState extends State<Editor> {
     );
 
     final Widget toolbar = Collapsible(
-      axis: isToolbarVertical
-          ? CollapsibleAxis.horizontal
-          : CollapsibleAxis.vertical,
+      axis: isToolbarVertical ? .horizontal : .vertical,
       collapsed:
           DynamicMaterialApp.isFullscreen &&
           !stows.editorToolbarShowInFullscreen.value,
       maintainState: true,
       child: SafeArea(
-        bottom: stows.editorToolbarAlignment.value != AxisDirection.up,
+        bottom: stows.editorToolbarAlignment.value != .up,
         child: Toolbar(
           readOnly: coreInfo.readOnly,
           setTool: (tool) {
@@ -1915,16 +1947,21 @@ class EditorState extends State<Editor> {
 
     final Widget body;
     if (isToolbarVertical) {
+      final editorToolbarAlignment = stows.editorToolbarAlignment.value;
       body = Row(
-        textDirection: stows.editorToolbarAlignment.value == AxisDirection.left
-            ? .ltr
-            : .rtl,
+        textDirection: editorToolbarAlignment == .left ? .ltr : .rtl,
         children: [
           toolbar,
           Expanded(
             child: Column(
               children: [
-                Expanded(child: canvas),
+                Expanded(
+                  child: SafeArea(
+                    left: editorToolbarAlignment != .left,
+                    right: editorToolbarAlignment != .right,
+                    child: canvas,
+                  ),
+                ),
                 readonlyBanner,
               ],
             ),
@@ -1932,13 +1969,17 @@ class EditorState extends State<Editor> {
         ],
       );
     } else {
+      final editorToolbarAlignment = stows.editorToolbarAlignment.value;
       body = Column(
-        verticalDirection:
-            stows.editorToolbarAlignment.value == AxisDirection.up
-            ? VerticalDirection.up
-            : VerticalDirection.down,
+        verticalDirection: editorToolbarAlignment == .up ? .up : .down,
         children: [
-          Expanded(child: canvas),
+          Expanded(
+            child: SafeArea(
+              top: editorToolbarAlignment != .up,
+              bottom: editorToolbarAlignment != .down,
+              child: canvas,
+            ),
+          ),
           toolbar,
           readonlyBanner,
         ],

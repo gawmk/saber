@@ -1,5 +1,5 @@
-import 'package:flutter/material.dart';
 import 'package:flutter_quill/flutter_quill.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:saber/components/canvas/_stroke.dart';
 import 'package:saber/components/canvas/image/editor_image.dart';
 import 'package:saber/data/editor/page.dart';
@@ -206,6 +206,26 @@ class const HistoricPageDelete({
 }) extends Historic {
   @override
   HistoricPageInsert reverse() => .new(pageIndex: pageIndex, page: page);
+}
+
+/// Multiple [pages] were inserted starting at [pageIndex].
+class const HistoricMultiplePageInsert({
+  required final int pageIndex,
+  required final List<EditorPage> pages,
+}) extends Historic {
+  @override
+  HistoricMultiplePageDelete reverse() =>
+      .new(pageIndex: pageIndex, pages: pages);
+}
+
+/// Multiple [pages] were deleted starting at [pageIndex].
+class const HistoricMultiplePageDelete({
+  required final int pageIndex,
+  required final List<EditorPage> pages,
+}) extends Historic {
+  @override
+  HistoricMultiplePageInsert reverse() =>
+      .new(pageIndex: pageIndex, pages: pages);
 }
 
 /// A change in the Quill text editor.
